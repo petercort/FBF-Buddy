@@ -14,11 +14,16 @@ import {
   getWaxReminderLevel,
   isSupportedRideType
 } from './shared-library/chain-reminders.js';
+import {
+  queueRideReminder,
+  sendDueRideReminders
+} from './shared-library/ride-reminder-queue.js';
 
 const STRAVA_WEBHOOK_PORT = 3000;
 const DISCORD_BOT_API_URL = process.env.DISCORD_BOT_API_URL || 'http://localhost:3001';
 const WAX_REMINDER_CHECK_INTERVAL_MS = 60 * 60 * 1000;
 const WAX_REMINDER_REPEAT_MS = 7 * 24 * 60 * 60 * 1000;
+const RIDE_REMINDER_CHECK_INTERVAL_MS = 5 * 1000;
 const app = express();
 
 // Track service readiness
@@ -139,6 +144,31 @@ async function runWeeklyWaxReminders() {
   }
 }
 
+async function runRideReminderQueue() {
+  const { RideRemindersTable } = await getTables();
+  await sendDueRideReminders(RideRemindersTable, sendDiscordMessage);
+}
+
+function startRideReminderScheduler() {
+  let running = false;
+  const run = async () => {
+    if (running) {
+      return;
+    }
+    running = true;
+    try {
+      await runRideReminderQueue();
+    } catch (error) {
+      console.error('Queued ride reminder check failed:', error);
+    } finally {
+      running = false;
+    }
+  };
+
+  run();
+  setInterval(run, RIDE_REMINDER_CHECK_INTERVAL_MS);
+}
+
 function startWaxReminderScheduler() {
   const run = () => {
     runWeeklyWaxReminders().catch((error) => {
@@ -246,8 +276,8 @@ function requireDatabase(req, res, next) {
 
 // Helper to get database tables (lazy load)
 async function getTables() {
-  const { UsersTable, BikesTable } = await import('./db-objects.js');
-  return { UsersTable, BikesTable };
+  const { UsersTable, BikesTable, RideRemindersTable } = await import('./db-objects.js');
+  return { UsersTable, BikesTable, RideRemindersTable };
 }
 
 app.post('/webhook', async (req, res) => {
@@ -260,7 +290,13 @@ app.post('/webhook', async (req, res) => {
   const event = req.body;
   const { UsersTable } = await getTables();
 
-  if (event.object_type === 'activity' && event.aspect_type === 'create') {
+  if (event.object_type === 'activity' && event.aspect_type === 'delete') {
+    const { RideRemindersTable } = await getTables();
+    await queueRideReminder(RideRemindersTable, { activityId: String(event.object_id) });
+  } else if (
+    event.object_type === 'activity' &&
+    ['create', 'update'].includes(event.aspect_type)
+  ) {
     const ownerIdString = event.owner_id.toString();
     const user = await UsersTable.findOne({ where: { strava_user_id: ownerIdString } });
     if (user) {
@@ -270,8 +306,12 @@ app.post('/webhook', async (req, res) => {
           headers: { Authorization: `Bearer ${stravaAccessToken}` }
         });
         
+        const { RideRemindersTable } = await getTables();
         if (!isSupportedRideType(activityData.data.type) || !activityData.data.gear) {
           console.log(`Skipping activity ${event.object_id}: type=${activityData.data.type}, has_gear=${!!activityData.data.gear}`);
+          await queueRideReminder(RideRemindersTable, {
+            activityId: String(event.object_id)
+          });
           return res.sendStatus(200);
         }
         console.log(`Processing activity ${event.object_id}: type=${activityData.data.type}, has_gear=${!!activityData.data.gear}`);
@@ -281,12 +321,15 @@ app.post('/webhook', async (req, res) => {
         await syncBike(gearId, currentDistance, user.dataValues.userId);
         const bikeDetails = await getBikeDetails(gearId, user.dataValues.userId);
         const milesSinceWax = getMilesSinceWax(currentDistance, bikeDetails.lastWaxedDistance);
-        if (getWaxReminderLevel(milesSinceWax)) {
-          await sendDiscordMessage(
-            user.dataValues.userId,
-            buildRideReminderMessage(bikeDetails.name, milesSinceWax)
-          );
-        }
+        const reminderLevel = getWaxReminderLevel(milesSinceWax);
+        await queueRideReminder(RideRemindersTable, {
+          activityId: String(event.object_id),
+          userId: user.dataValues.userId,
+          bikeId: gearId,
+          message: reminderLevel
+            ? buildRideReminderMessage(bikeDetails.name, milesSinceWax)
+            : null
+        });
         console.log(`Updated distance for gear ${gearId} to ${Math.round(currentDistance * 0.000621371)}`);
       } catch (error) {
         console.error(`Error processing Strava activity ${event.object_id}:`, error);
@@ -529,6 +572,7 @@ app.listen(STRAVA_WEBHOOK_PORT, async () => {
     console.log('='.repeat(60));
     dbInitialized = true;
     isReady = true;
+    startRideReminderScheduler();
     startWaxReminderScheduler();
   } catch (error) {
     console.error('='.repeat(60));

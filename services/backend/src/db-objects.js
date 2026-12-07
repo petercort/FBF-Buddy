@@ -4,10 +4,12 @@ import { getAzureSecretsClient } from './shared-library/azure-secrets.js';
 
 import usersModel from './models/users.js';
 import bikesModel from './models/bikes.js';
+import rideRemindersModel from './models/ride-reminders.js';
 
 let sequelizeInstance;
 let UsersTable;
 let BikesTable;
+let RideRemindersTable;
 let isDbInitialized = false;
 
 // Initialize database connection (called from app.js after server starts)
@@ -53,6 +55,19 @@ async function initializeDatabase() {
     await sequelizeInstance.query(
       'ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "lastWaxReminderAt" TIMESTAMP WITH TIME ZONE'
     );
+    await sequelizeInstance.query(
+      `CREATE TABLE IF NOT EXISTS "ride_reminders" (
+        "activityId" VARCHAR(255) PRIMARY KEY,
+        "userId" VARCHAR(255) NOT NULL,
+        "bikeId" VARCHAR(255) NOT NULL,
+        "message" TEXT NOT NULL,
+        "scheduledAt" TIMESTAMP WITH TIME ZONE NOT NULL,
+        "status" VARCHAR(20) NOT NULL
+      )`
+    );
+    await sequelizeInstance.query(
+      `UPDATE "ride_reminders" SET "status" = 'pending' WHERE "status" = 'sending'`
+    );
 
     // Initialize models
     console.log('[DB] Initializing database models...');
@@ -60,6 +75,8 @@ async function initializeDatabase() {
     console.log('[DB]   - UsersTable model initialized');
     BikesTable = bikesModel(sequelizeInstance, Sequelize.DataTypes);
     console.log('[DB]   - BikesTable model initialized');
+    RideRemindersTable = rideRemindersModel(sequelizeInstance, Sequelize.DataTypes);
+    console.log('[DB]   - RideRemindersTable model initialized');
     
     isDbInitialized = true;
     console.log('[DB] Database initialization complete');
@@ -97,4 +114,4 @@ async function testDatabaseConnection() {
   }
 }
 
-export { UsersTable, BikesTable, initializeDatabase, testDatabaseConnection, isDbInitialized, sequelizeInstance as sequelize };
+export { UsersTable, BikesTable, RideRemindersTable, initializeDatabase, testDatabaseConnection, isDbInitialized, sequelizeInstance as sequelize };
